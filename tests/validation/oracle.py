@@ -1,0 +1,189 @@
+"""First-principles isolated liquidation prices.
+
+This module is the expected-value oracle for the validation tests. It does
+not import the heatmap package. Formulas follow the exchange documents cited
+on each branch.
+
+Shared margin-balance formula (maintenance amount is zero, no close fee, no
+extra margin), used by Binance USD-M isolated one-way positions and, in that
+same limit, by OKX USDT swaps::
+
+    long:  entry * (1 - 1/leverage) / (1 - mmr)
+    short: entry * (1 + 1/leverage) / (1 + mmr)
+
+Binance's published one-way form is
+
+    LP = (WB + cum - side * qty * entry) / (qty * mmr - side * qty)
+
+with ``side = +1`` for a long and ``side = -1`` for a short, ``WB`` the
+isolated wallet balance, and ``cum`` the bracket maintenance amount.
+See https://www.binance.com/en/support/faq/detail/b3c689c1f50a44cabb3a84e663b81d93
+
+Maintenance margin on that venue is ``notional * mmr - cum``. Bracket
+maintenance amounts are the deduction that keeps maintenance margin
+continuous at a tier boundary:
+
+    cum_n = cum_(n-1) + notional_floor_n * (mmr_n - mmr_(n-1))
+
+Bybit states that recurrence directly:
+https://www.bybit.com/en/help-center/article/Maintenance-Margin-USDT-Contract
+
+Bybit's older isolated USDT article uses a different, entry-notional formula
+(no mark price in the denominator). Worked examples on that page are the
+``venue="bybit"`` branch:
+https://www.bybit.com/en/help-center/article/Liquidation-Price-USDT-Contract
+
+OKX USDT-margined isolated estimated liquidation price:
+https://www.okx.com/en-us/help/vii-introduction-to-the-isolated-mode-of-single-multi-currency-portfolio-margin
+"""
+
+from __future__ import annotations
+
+import math
+
+VENUES = ("binance", "bybit", "okx")
+
+
+def liq_price(
+    entry: float,
+    leverage: float,
+    side: str,
+    mmr: float,
+    *,
+    qty: float = 1.0,
+    cum: float = 0.0,
+    fee: float = 0.0,
+    extra_margin: float = 0.0,
+    venue: str = "binance",
+) -> float:
+    """Isolated liquidation price for one position.
+
+    ``side`` is ``"long"`` or ``"short"``. ``mmr`` and ``fee`` are decimals
+    (``0.004`` is 0.4%). ``cum`` is the Binance maintenance amount, which is
+    the same role as Bybit's maintenance-margin deduction. ``qty`` is base
+    size. ``extra_margin`` is quote added to the isolated wallet (negative
+    when funding is taken from position margin).
+    """
+    _validate(entry, leverage, side, mmr, qty, cum, fee, extra_margin, venue)
+    if venue == "bybit":
+        return _bybit_classic(entry, leverage, side, mmr, qty, cum, extra_margin)
+    if venue == "okx":
+        return _okx(entry, leverage, side, mmr, qty, fee, extra_margin)
+    return _binance(entry, leverage, side, mmr, qty, cum, extra_margin)
+
+
+def _validate(
+    entry: float,
+    leverage: float,
+    side: str,
+    mmr: float,
+    qty: float,
+    cum: float,
+    fee: float,
+    extra_margin: float,
+    venue: str,
+) -> None:
+    if venue not in VENUES:
+        raise ValueError(f"venue must be one of {VENUES}, got {venue!r}")
+    if side not in ("long", "short"):
+        raise ValueError(f"side must be 'long' or 'short', got {side!r}")
+    if entry <= 0:
+        raise ValueError("entry must be positive")
+    if leverage <= 1:
+        raise ValueError("leverage must be greater than 1")
+    if mmr < 0 or mmr >= 1:
+        raise ValueError("mmr must be in [0, 1)")
+    if qty <= 0:
+        raise ValueError("qty must be positive")
+    if fee < 0 or fee >= 1:
+        raise ValueError("fee must be in [0, 1)")
+    if cum < 0:
+        raise ValueError("cum must be >= 0")
+    # extra_margin may be negative when funding is charged to the position.
+    if not all(
+        math.isfinite(value)
+        for value in (entry, leverage, mmr, qty, cum, fee, extra_margin)
+    ):
+        raise ValueError("inputs must be finite")
+    if venue == "bybit" and fee != 0:
+        raise ValueError("the Bybit classic isolated formula has no close-fee term")
+    if venue == "okx" and cum != 0:
+        raise ValueError("OKX isolated tiers adjust mmr; they do not take cum")
+
+
+def _binance(
+    entry: float,
+    leverage: float,
+    side: str,
+    mmr: float,
+    qty: float,
+    cum: float,
+    extra_margin: float,
+) -> float:
+    """Binance isolated one-way wallet, including bracket cum and extra margin.
+
+    Wallet balance is initial margin plus extra margin. Liquidation is where
+    margin balance equals ``mark_notional * mmr - cum``.
+    """
+    # LP = (WB + cum - side * qty * entry) / (qty * mmr - side * qty)
+    # side is +1 long, -1 short. WB is the isolated wallet balance.
+    wallet = entry * qty / leverage + extra_margin
+    side_sign = 1.0 if side == "long" else -1.0
+    numerator = wallet + cum - side_sign * qty * entry
+    denominator = qty * mmr - side_sign * qty
+    if denominator == 0:
+        raise ValueError("Binance denominator is zero")
+    return numerator / denominator
+
+
+def _okx(
+    entry: float,
+    leverage: float,
+    side: str,
+    mmr: float,
+    qty: float,
+    fee: float,
+    extra_margin: float,
+) -> float:
+    """OKX USDT isolated estimated liquidation price.
+
+    ``qty`` is face value times contract count times the contract multiplier,
+    in base asset. Margin balance is initial margin plus margin added.
+    """
+    margin = entry * qty / leverage + extra_margin
+    if side == "long":
+        denominator = qty * (mmr + fee - 1.0)
+        if denominator == 0:
+            raise ValueError("OKX long denominator is zero")
+        return (margin - qty * entry) / denominator
+    denominator = qty * (mmr + fee + 1.0)
+    return (margin + qty * entry) / denominator
+
+
+def _bybit_classic(
+    entry: float,
+    leverage: float,
+    side: str,
+    mmr: float,
+    qty: float,
+    deduction: float,
+    extra_margin: float,
+) -> float:
+    """Bybit isolated formula from the USDT liquidation-price article.
+
+    Maintenance margin uses entry notional, not the mark notional:
+
+        position value = qty * entry
+        initial margin = position value / leverage
+        maintenance = position value * mmr - deduction
+        long:  entry - (initial - maintenance) / qty - extra / qty
+        short: entry + (initial - maintenance) / qty + extra / qty
+    """
+    position_value = qty * entry
+    initial = position_value / leverage
+    maintenance = position_value * mmr - deduction
+    cushion = (initial - maintenance) / qty
+    extra = extra_margin / qty
+    if side == "long":
+        return entry - cushion - extra
+    return entry + cushion + extra

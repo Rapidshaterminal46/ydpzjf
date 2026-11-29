@@ -1,0 +1,17 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+__pycache__/
+*.py[cod]
+.cache/
+*.png
+*.npz
+.venv/
+.pytest_cache/
+.worktrees/
+.superpowers/
+.hypothesis/
+build/
+dist/
+*.egg-info/
+!web/assets/*.png
+!docs/assets/*.png
+.claude/worktrees/
